@@ -17,6 +17,7 @@ import (
 	"github.com/sealjay/mcp-whatsapp/internal/accessjwt/jwttest"
 	"github.com/sealjay/mcp-whatsapp/internal/client"
 	"github.com/sealjay/mcp-whatsapp/internal/policy"
+	"github.com/sealjay/mcp-whatsapp/internal/ratelimit"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -711,5 +712,38 @@ func TestAutoRecipientsPolicyValidation(t *testing.T) {
 		if _, err := policy.Load(p); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// Regression: the digest sends to the family group and then to yourself
+// within seconds; the client's anti-spam spacing must not refuse the second
+// one. Automatic destinations bypass it; approved sends to others do not.
+func TestAutomaticSendsBypassSpacingLimiterApprovedDoNot(t *testing.T) {
+	e := newEnv(t)
+	e.open(writePolicyAuto(t, e.dir, spouseEntry, `{"name":"//TODO:","id":"`+familyGroup+`"}`))
+	var bypass []bool
+	e.sender.onSend = func(ctx context.Context) { bypass = append(bypass, ratelimit.BypassFromContext(ctx)) }
+	if _, err := e.m.Request(context.Background(), familyGroup, "shared"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.Request(context.Background(), ownNum, "private"); err != nil {
+		t.Fatal(err)
+	}
+	id := e.request(spouse, "hi")
+	if c := e.post(id, "approve", e.tokenFor(id), e.jwt(approveAUD), nil); c != http.StatusSeeOther {
+		t.Fatalf("approve: %d", c)
+	}
+	if len(bypass) != 3 || !bypass[0] || !bypass[1] || bypass[2] {
+		t.Fatalf("bypass per send = %v, want [true true false]", bypass)
+	}
+}
+
+func TestAutomaticSendFailureNamesReason(t *testing.T) {
+	e := newEnv(t)
+	e.open(writePolicyOpts(t, e.dir, "", true))
+	e.sender.result = client.SendResult{Message: "rate limited: too soon"}
+	_, err := e.m.Request(context.Background(), ownNum, "x")
+	if err == nil || !strings.Contains(err.Error(), "rate limited: too soon") {
+		t.Fatalf("err=%v", err)
 	}
 }

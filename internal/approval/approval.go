@@ -39,6 +39,7 @@ import (
 	"github.com/sealjay/mcp-whatsapp/internal/accessjwt"
 	"github.com/sealjay/mcp-whatsapp/internal/client"
 	"github.com/sealjay/mcp-whatsapp/internal/policy"
+	"github.com/sealjay/mcp-whatsapp/internal/ratelimit"
 )
 
 const (
@@ -479,11 +480,16 @@ func (m *Manager) deliverNow(target types.JID, name, kind, body, label string) (
 		id, randHex(16), target.String(), name, body, now.Unix(), now.Unix(), StatusSending, kind, now.Unix()); err != nil {
 		return "", err
 	}
-	switch m.record(id, m.send.Send(ctx, target.String(), body)) {
+	// Automatic destinations (yourself, the configured family group) skip
+	// the client's anti-spam spacing: they have their own hourly cap above,
+	// and a digest legitimately sends to both within seconds. Approved sends
+	// to anyone else still go through the limiter.
+	sr := m.send.Send(ratelimit.WithBypass(ctx), target.String(), body)
+	switch m.record(id, sr) {
 	case StatusSent:
 		return "SENT to " + label + ".", nil
 	case StatusFailed:
-		return "", fmt.Errorf("not sent to %s; nothing went out", label)
+		return "", fmt.Errorf("not sent to %s; nothing went out (%s)", label, sr.Message)
 	default:
 		return "", fmt.Errorf("send to %s may or may not have gone through; check WhatsApp (not retried)", label)
 	}

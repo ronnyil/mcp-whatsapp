@@ -63,7 +63,7 @@ func (c *Client) send(ctx context.Context, recipient, message, mediaPath string,
 	// cannot forge.
 	if c.limiter != nil {
 		if ratelimit.BypassFromContext(ctx) {
-			c.log.Warnf("RATE LIMIT OVERRIDE: send to %s bypassed the limiter via X-Rate-Limit-Override", c.redactor.JID(recipientJID.String()))
+			c.log.Infof("rate limiter bypassed for send to %s (operator override or automatic destination)", c.redactor.JID(recipientJID.String()))
 		} else {
 			isContact := c.IsKnownContact(recipientJID)
 			if d := c.limiter.AllowSend(isContact); !d.Allowed {
