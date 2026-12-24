@@ -75,6 +75,12 @@ Add recipients to `/etc/whatsapp-mcp/personal.json` (ask Claude to
 `list_groups` for group JIDs), then restart the service. Repeat for `second`
 (admin port 8866).
 
+To let Claude create polls, add `"send_poll"` to `tools` in the same file and
+restart. Polls follow the same rules as messages: immediate to yourself and
+`auto_send_recipients`, an approval link for allowlisted recipients, refused
+for anyone else. Remove `"send_poll"` before rolling back to a build without
+it: an older binary refuses to start on a tool it does not know.
+
 ## 5. Mail, digest, heartbeat
 
 ```bash

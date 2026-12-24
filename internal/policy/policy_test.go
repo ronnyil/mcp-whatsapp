@@ -54,6 +54,19 @@ func TestSendRequiresApprovalConfig(t *testing.T) {
 	}
 }
 
+func TestSendPollRequiresApprovalConfig(t *testing.T) {
+	if _, err := load(t, `{"account_label":"x","tools":["send_poll"],`+access+`}`); err == nil {
+		t.Error("send_poll accepted without approval config")
+	}
+	p, err := load(t, `{"account_label":"x","tools":["send_poll"],"approval":{"listen":"127.0.0.1:9","public_url":"https://a"},`+access+`}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.NeedsApprover() {
+		t.Error("send_poll alone must start the approval manager")
+	}
+}
+
 func TestAccessIdentityRequired(t *testing.T) {
 	if _, err := load(t, `{"account_label":"x","tools":["list_chats"]}`); err == nil {
 		t.Error("policy without access settings accepted")

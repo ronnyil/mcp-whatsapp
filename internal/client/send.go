@@ -56,23 +56,8 @@ func (c *Client) send(ctx context.Context, recipient, message, mediaPath string,
 		return SendResult{Success: false, Message: err.Error()}
 	}
 
-	// Daemon-side rate limit — defense-in-depth against a client (or the LLM
-	// driving it) fanning out sends faster than WhatsApp tolerates. The
-	// operator override rides on a context value the MCP layer only sets when
-	// the request carried the X-Rate-Limit-Override header, which the model
-	// cannot forge.
-	if c.limiter != nil {
-		if ratelimit.BypassFromContext(ctx) {
-			c.log.Infof("rate limiter bypassed for send to %s (operator override or automatic destination)", c.redactor.JID(recipientJID.String()))
-		} else {
-			isContact := c.IsKnownContact(recipientJID)
-			if d := c.limiter.AllowSend(isContact); !d.Allowed {
-				c.log.Warnf("Rate limited: send to %s denied (%s); retry in %s", c.redactor.JID(recipientJID.String()), d.Reason, d.RetryAfter.Round(time.Second))
-				return SendResult{Success: false, Message: fmt.Sprintf(
-					"rate limited: %s — retry in %s (set the X-Rate-Limit-Override header to bypass; see the daemon rate-limit docs)",
-					d.Reason, d.RetryAfter.Round(time.Second))}
-			}
-		}
+	if denied := c.checkRateLimit(ctx, recipientJID); denied != nil {
+		return *denied
 	}
 
 	// Detect disappearing timer for group chats; direct chats default to 0.
@@ -101,6 +86,30 @@ func (c *Client) send(ctx context.Context, recipient, message, mediaPath string,
 		Message: fmt.Sprintf("Message sent to %s", recipient),
 		ID:      resp.ID,
 	}
+}
+
+// checkRateLimit applies the daemon-side rate limit and returns a failed
+// SendResult when the send must not go out, or nil when it may. It is
+// defense-in-depth against a client (or the LLM driving it) fanning out sends
+// faster than WhatsApp tolerates. The operator override rides on a context
+// value the MCP layer only sets when the request carried the
+// X-Rate-Limit-Override header, which the model cannot forge.
+func (c *Client) checkRateLimit(ctx context.Context, recipientJID types.JID) *SendResult {
+	if c.limiter == nil {
+		return nil
+	}
+	if ratelimit.BypassFromContext(ctx) {
+		c.log.Infof("rate limiter bypassed for send to %s (operator override or automatic destination)", c.redactor.JID(recipientJID.String()))
+		return nil
+	}
+	d := c.limiter.AllowSend(c.IsKnownContact(recipientJID))
+	if d.Allowed {
+		return nil
+	}
+	c.log.Warnf("Rate limited: send to %s denied (%s); retry in %s", c.redactor.JID(recipientJID.String()), d.Reason, d.RetryAfter.Round(time.Second))
+	return &SendResult{Success: false, Message: fmt.Sprintf(
+		"rate limited: %s — retry in %s (set the X-Rate-Limit-Override header to bypass; see the daemon rate-limit docs)",
+		d.Reason, d.RetryAfter.Round(time.Second))}
 }
 
 // ephemeralContextInfo returns the MessageContextInfo carrying the group's

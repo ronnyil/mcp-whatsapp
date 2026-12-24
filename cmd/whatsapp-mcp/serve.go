@@ -145,7 +145,7 @@ func runServe(storeDir string, redactor *security.Redactor, args []string) int {
 
 	var approver mcpsrv.Approver
 	var approvalFailed atomic.Bool
-	if pol.ToolAllowed("send_message") {
+	if pol.NeedsApprover() {
 		if !isLoopbackAddr(pol.Approval.Listen) {
 			fmt.Fprintln(os.Stderr, "approval.listen must be a loopback address")
 			return 2

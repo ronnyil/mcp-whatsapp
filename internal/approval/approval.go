@@ -1,9 +1,9 @@
-// Package approval turns send_message into a two-step operation:
+// Package approval turns send_message and send_poll into a two-step operation:
 //
 //  1. The MCP tool files a pending request (recipient already checked against
 //     the allowlist) and returns a link. Nothing is sent.
 //  2. A human opens the link behind Cloudflare Access, sees the account,
-//     recipient and exact text, and taps Approve. Only then is one send
+//     recipient and exact text or poll, and taps Approve. Only then is one send
 //     attempted.
 //
 // Guarantees: at most one send attempt per request (an atomic
@@ -23,6 +23,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"log"
@@ -50,6 +51,9 @@ const (
 const (
 	maxOpen        = 20                 // cap on simultaneously pending requests
 	maxBody        = 4096               // characters; WhatsApp allows more, a personal tool doesn't need it
+	maxPollOptions = 12                 // what WhatsApp's own apps allow
+	maxQuestion    = 255                // characters
+	maxOption      = 100                // characters
 	keepBody       = 24 * time.Hour     // text of finished requests is wiped after this
 	keepRow        = 7 * 24 * time.Hour // rows are deleted after this
 	defaultTimeout = 45 * time.Second
@@ -70,6 +74,7 @@ const (
 type Sender interface {
 	IsConnected() bool
 	Send(ctx context.Context, recipient, message string) client.SendResult
+	SendPoll(ctx context.Context, recipient, question string, options []string, selectableCount int) client.SendResult
 	OwnJID() types.JID
 }
 
@@ -124,6 +129,17 @@ func Open(storeDir string, pol *policy.Policy, send Sender, lids policy.LIDResol
 	)`); err != nil {
 		return nil, err
 	}
+	// poll was added later; it is '' for text messages, else a JSON client.Poll
+	// (body then holds the question).
+	var hasPoll int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name='poll'`).Scan(&hasPoll); err != nil {
+		return nil, err
+	}
+	if hasPoll == 0 {
+		if _, err := db.Exec(`ALTER TABLE requests ADD COLUMN poll TEXT NOT NULL DEFAULT ''`); err != nil {
+			return nil, err
+		}
+	}
 	_ = os.Chmod(path, 0o600)
 	m := &Manager{
 		db: db, pol: pol, send: send, lids: lids, access: access,
@@ -159,16 +175,91 @@ func (m *Manager) Request(ctx context.Context, rawRecipient, body string) (strin
 	if len([]rune(body)) > maxBody {
 		return "", fmt.Errorf("message longer than %d characters", maxBody)
 	}
+	return m.request(ctx, rawRecipient, content{body: body})
+}
+
+// RequestPoll is what the send_poll tool calls. It follows the same rules as
+// Request.
+func (m *Manager) RequestPoll(ctx context.Context, rawRecipient string, poll client.Poll) (string, error) {
+	poll, err := cleanPoll(poll)
+	if err != nil {
+		return "", err
+	}
+	return m.request(ctx, rawRecipient, content{body: poll.Question, poll: &poll})
+}
+
+// content is what gets sent: a text, or a poll whose question is body.
+type content struct {
+	body string
+	poll *client.Poll
+}
+
+// pollJSON is the stored form of the poll, "" for a text.
+func (c content) pollJSON() string {
+	if c.poll == nil {
+		return ""
+	}
+	b, _ := json.Marshal(c.poll) // strings and an int: cannot fail
+	return string(b)
+}
+
+func (m *Manager) deliver(ctx context.Context, to string, c content) client.SendResult {
+	if c.poll != nil {
+		return m.send.SendPoll(ctx, to, c.poll.Question, c.poll.Options, c.poll.SelectableCount)
+	}
+	return m.send.Send(ctx, to, c.body)
+}
+
+// cleanPoll trims and validates a poll. Votes are matched by a hash of the
+// option text, so two equal options could not be told apart.
+func cleanPoll(p client.Poll) (client.Poll, error) {
+	p.Question = strings.TrimSpace(p.Question)
+	if p.Question == "" {
+		return p, fmt.Errorf("question must not be empty")
+	}
+	if len([]rune(p.Question)) > maxQuestion {
+		return p, fmt.Errorf("question longer than %d characters", maxQuestion)
+	}
+	if len(p.Options) < 2 || len(p.Options) > maxPollOptions {
+		return p, fmt.Errorf("a poll needs 2 to %d options", maxPollOptions)
+	}
+	seen := map[string]bool{}
+	opts := make([]string, 0, len(p.Options))
+	for _, o := range p.Options {
+		o = strings.TrimSpace(o)
+		switch {
+		case o == "":
+			return p, fmt.Errorf("poll options must not be empty")
+		case len([]rune(o)) > maxOption:
+			return p, fmt.Errorf("poll option longer than %d characters", maxOption)
+		case seen[o]:
+			return p, fmt.Errorf("poll option %q appears twice", o)
+		}
+		seen[o] = true
+		opts = append(opts, o)
+	}
+	p.Options = opts
+	if p.SelectableCount == 0 {
+		p.SelectableCount = 1
+	}
+	if p.SelectableCount < 1 || p.SelectableCount > len(opts) {
+		return p, fmt.Errorf("selectable_count must be between 1 and the number of options")
+	}
+	return p, nil
+}
+
+// request applies the delivery rules shared by texts and polls.
+func (m *Manager) request(ctx context.Context, rawRecipient string, c content) (string, error) {
 	if m.pol.AutoSendToSelf {
 		own := m.send.OwnJID()
 		if target, err := policy.Canonical(ctx, m.lids, rawRecipient); err == nil && !own.IsEmpty() && target == own {
-			return m.sendToSelf(own, body)
+			return m.sendToSelf(own, c)
 		}
 	}
 	if len(m.pol.AutoSendRecipients) > 0 {
 		if target, err := policy.Canonical(ctx, m.lids, rawRecipient); err == nil {
 			if name, ok := m.pol.AutoRecipient(target); ok {
-				return m.sendAuto(target, name, body)
+				return m.sendAuto(target, name, c)
 			}
 		}
 	}
@@ -188,9 +279,9 @@ func (m *Manager) Request(ctx context.Context, rawRecipient, body string) (strin
 	id := randHex(16)
 	exp := now.Add(time.Duration(m.pol.Approval.TTLMinutes) * time.Minute)
 	if _, err := m.db.ExecContext(ctx,
-		`INSERT INTO requests (id, token, recipient_jid, recipient_name, body, created_at, expires_at, status)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, randHex(16), jid.String(), name, body, now.Unix(), exp.Unix(), StatusPending); err != nil {
+		`INSERT INTO requests (id, token, recipient_jid, recipient_name, body, poll, created_at, expires_at, status)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, randHex(16), jid.String(), name, c.body, c.pollJSON(), now.Unix(), exp.Unix(), StatusPending); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("NOT SENT YET. Approval required. Ask the user to open %s/a/%s to review and approve "+
@@ -201,8 +292,8 @@ func (m *Manager) Request(ctx context.Context, rawRecipient, body string) (strin
 // Cleanup expires stale pending requests and removes old text and rows.
 func (m *Manager) Cleanup() {
 	now := m.now().Unix()
-	_, _ = m.db.Exec(`UPDATE requests SET status=?, body='' WHERE status=? AND expires_at<=?`, StatusExpired, StatusPending, now)
-	_, _ = m.db.Exec(`UPDATE requests SET body='' WHERE status NOT IN (?, ?) AND created_at<=?`,
+	_, _ = m.db.Exec(`UPDATE requests SET status=?, body='', poll='' WHERE status=? AND expires_at<=?`, StatusExpired, StatusPending, now)
+	_, _ = m.db.Exec(`UPDATE requests SET body='', poll='' WHERE status NOT IN (?, ?) AND created_at<=?`,
 		StatusPending, StatusSending, now-int64(keepBody/time.Second))
 	_, _ = m.db.Exec(`DELETE FROM requests WHERE status<>? AND created_at<=?`, StatusSending, now-int64(keepRow/time.Second))
 }
@@ -225,18 +316,25 @@ func (m *Manager) RunJanitor(ctx context.Context) {
 type Row struct {
 	ID, Token, JID, Name, Body, Status, Result string
 	Created, Expires                           time.Time
+	Poll                                       *client.Poll // nil for a text
 }
 
 // Load returns a request by ID (tests and the page).
 func (m *Manager) Load(ctx context.Context, id string) (*Row, error) {
 	var r Row
 	var c, e int64
+	var poll string
 	err := m.db.QueryRowContext(ctx,
-		`SELECT id, token, recipient_jid, recipient_name, body, status, result, created_at, expires_at
+		`SELECT id, token, recipient_jid, recipient_name, body, poll, status, result, created_at, expires_at
 		 FROM requests WHERE id=?`, id).
-		Scan(&r.ID, &r.Token, &r.JID, &r.Name, &r.Body, &r.Status, &r.Result, &c, &e)
+		Scan(&r.ID, &r.Token, &r.JID, &r.Name, &r.Body, &poll, &r.Status, &r.Result, &c, &e)
 	if err != nil {
 		return nil, err
+	}
+	if poll != "" {
+		if err := json.Unmarshal([]byte(poll), &r.Poll); err != nil {
+			return nil, fmt.Errorf("stored poll: %w", err)
+		}
 	}
 	r.Created, r.Expires = time.Unix(c, 0), time.Unix(e, 0)
 	return &r, nil
@@ -276,11 +374,13 @@ button{font-size:18px;padding:14px;width:100%;margin-top:12px;border-radius:8px;
 .ok{background:#1a7f37;color:#fff;border:0}</style></head><body>
 {{if .IsList}}<h2>Pending approvals: {{.Account}}</h2>{{range .List}}<p><a href="/a/{{.ID}}">{{.Name}}</a>, expires {{.Expires.Format "15:04"}}</p>{{else}}<p>Nothing pending.</p>{{end}}
 {{else}}{{with .Req}}
-<h2>Send WhatsApp message?</h2>
+<h2>Send WhatsApp {{if .Poll}}poll{{else}}message{{end}}?</h2>
 <div class="k">From account</div><div class="v">{{$.Account}}</div>
 <div class="k">To</div><div class="v">{{.Name}}</div><div class="k">{{.JID}}</div>
-<div class="k">Exact text</div><pre>{{.Body}}</pre>
-<div class="k">Requested {{.Created.Format "Jan 2 15:04"}}, expires {{.Expires.Format "15:04"}}. Status: <b>{{.Status}}</b>{{if .Result}} ({{.Result}}){{end}}</div>
+{{if .Poll}}<div class="k">Poll question</div><pre>{{.Poll.Question}}</pre>
+<div class="k">Options (each voter may pick {{if eq .Poll.SelectableCount 1}}one{{else}}up to {{.Poll.SelectableCount}}{{end}})</div>{{range .Poll.Options}}<pre>{{.}}</pre>{{end}}
+{{else}}<div class="k">Exact text</div><pre>{{.Body}}</pre>
+{{end}}<div class="k">Requested {{.Created.Format "Jan 2 15:04"}}, expires {{.Expires.Format "15:04"}}. Status: <b>{{.Status}}</b>{{if .Result}} ({{.Result}}){{end}}</div>
 {{if eq .Status "pending"}}
 <form method="post"><input type="hidden" name="token" value="{{.Token}}">
 <button class="ok" name="action" value="approve">Approve and send</button>
@@ -358,7 +458,7 @@ func (m *Manager) decide(w http.ResponseWriter, r *http.Request) {
 
 	switch r.PostFormValue("action") {
 	case "reject":
-		_, _ = m.db.Exec(`UPDATE requests SET status=?, decided_by=?, decided_at=?, body=''
+		_, _ = m.db.Exec(`UPDATE requests SET status=?, decided_by=?, decided_at=?, body='', poll=''
 			WHERE id=? AND token=? AND status=?`, StatusRejected, email, now, id, token, StatusPending)
 		back()
 		return
@@ -405,7 +505,7 @@ func (m *Manager) attempt(id string) {
 		m.setStatus(id, StatusFailed, "WhatsApp not connected; nothing sent")
 		return
 	}
-	m.record(id, m.send.Send(ctx, req.JID, req.Body))
+	m.record(id, m.deliver(ctx, req.JID, content{body: req.Body, poll: req.Poll}))
 }
 
 // record stores the outcome of one send attempt and returns the status.
@@ -441,24 +541,24 @@ func (m *Manager) SendToSelf(body string) (string, error) {
 	if own.IsEmpty() {
 		return "", fmt.Errorf("not paired")
 	}
-	return m.sendToSelf(own, body)
+	return m.sendToSelf(own, content{body: body})
 }
 
 // sendToSelf delivers a note to the account's own chat without approval
 // (auto_send_to_self). It is capped per hour and recorded like any request.
-func (m *Manager) sendToSelf(own types.JID, body string) (string, error) {
-	return m.deliverNow(own, "Me (Message yourself)", autoSelf, body, "yourself (Message yourself chat)")
+func (m *Manager) sendToSelf(own types.JID, c content) (string, error) {
+	return m.deliverNow(own, "Me (Message yourself)", autoSelf, c, "yourself (Message yourself chat)")
 }
 
 // sendAuto delivers to one of the policy's auto_send_recipients without
 // approval, under its own hourly cap.
-func (m *Manager) sendAuto(target types.JID, name, body string) (string, error) {
-	return m.deliverNow(target, name, autoList, body, name)
+func (m *Manager) sendAuto(target types.JID, name string, c content) (string, error) {
+	return m.deliverNow(target, name, autoList, c, name)
 }
 
 // deliverNow sends immediately, at most once, and records the outcome. Each
 // kind (self / list) has its own hourly cap.
-func (m *Manager) deliverNow(target types.JID, name, kind, body, label string) (string, error) {
+func (m *Manager) deliverNow(target types.JID, name, kind string, c content, label string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), m.SendTimeout)
 	defer cancel()
 	now := m.now()
@@ -475,18 +575,21 @@ func (m *Manager) deliverNow(target types.JID, name, kind, body, label string) (
 	}
 	id := randHex(16)
 	if _, err := m.db.ExecContext(ctx,
-		`INSERT INTO requests (id, token, recipient_jid, recipient_name, body, created_at, expires_at, status, decided_by, decided_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, randHex(16), target.String(), name, body, now.Unix(), now.Unix(), StatusSending, kind, now.Unix()); err != nil {
+		`INSERT INTO requests (id, token, recipient_jid, recipient_name, body, poll, created_at, expires_at, status, decided_by, decided_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, randHex(16), target.String(), name, c.body, c.pollJSON(), now.Unix(), now.Unix(), StatusSending, kind, now.Unix()); err != nil {
 		return "", err
 	}
 	// Automatic destinations (yourself, the configured family group) skip
 	// the client's anti-spam spacing: they have their own hourly cap above,
 	// and a digest legitimately sends to both within seconds. Approved sends
 	// to anyone else still go through the limiter.
-	sr := m.send.Send(ratelimit.WithBypass(ctx), target.String(), body)
+	sr := m.deliver(ratelimit.WithBypass(ctx), target.String(), c)
 	switch m.record(id, sr) {
 	case StatusSent:
+		if c.poll != nil {
+			return fmt.Sprintf("SENT poll to %s. For get_poll_results: poll_message_id %s, chat_jid %s.", label, sr.ID, target), nil
+		}
 		return "SENT to " + label + ".", nil
 	case StatusFailed:
 		return "", fmt.Errorf("not sent to %s; nothing went out (%s)", label, sr.Message)

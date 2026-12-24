@@ -6,6 +6,8 @@ import (
 	"errors"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/sealjay/mcp-whatsapp/internal/client"
 )
 
 // registerMediaTools wires the poll + contact-card tools.
@@ -23,24 +25,42 @@ type sendPollArgs struct {
 	SelectableCount int      `json:"selectable_count,omitempty"`
 }
 
+const approvalPollDesc = "Send a WhatsApp poll from this account. Same delivery rules as send_message: to the account's own number and the few fixed destinations the server owner configured for automatic delivery, it is sent immediately (the result starts with \"SENT\" and includes the poll ID for get_poll_results). To anyone else nothing is sent by this call: the recipient must be on the server-side allowlist, and the call returns a one-time approval link the user must open and approve; always show that link to the user. Takes 2 to 12 different options. Returns plain text saying what happened, or an error."
+
 func (s *Server) registerSendPoll() {
+	desc := "Send a new WhatsApp poll message with 2 to 32 options; recipients see a votable poll card and an outgoing row plus poll metadata is persisted locally so votes can be tallied. Reversible via delete_message (revoke). Use send_poll_vote to cast votes and get_poll_results to read tallies. Returns a JSON object `{Success, Message, ID}` where `ID` is the poll message ID on success."
+	optionsDesc := "poll option labels; must contain between 2 and 32 entries"
+	if s.approver != nil {
+		desc = approvalPollDesc
+		optionsDesc = "poll option labels; 2 to 12 different entries"
+	}
 	tool := mcp.NewTool("send_poll",
-		mcp.WithDescription("Send a new WhatsApp poll message with 2 to 32 options; recipients see a votable poll card and an outgoing row plus poll metadata is persisted locally so votes can be tallied. Reversible via delete_message (revoke). Use send_poll_vote to cast votes and get_poll_results to read tallies. Returns a JSON object `{Success, Message, ID}` where `ID` is the poll message ID on success."),
+		mcp.WithDescription(desc),
 		mcp.WithString("recipient", mcp.Required(), mcp.Description(recipientDesc)),
 		mcp.WithString("question", mcp.Required(), mcp.Description("poll question text shown above the options")),
-		mcp.WithArray("options", mcp.Required(), mcp.Items(map[string]any{"type": "string"}), mcp.Description("poll option labels; must contain between 2 and 32 entries")),
+		mcp.WithArray("options", mcp.Required(), mcp.Items(map[string]any{"type": "string"}), mcp.Description(optionsDesc)),
 		mcp.WithNumber("selectable_count", mcp.DefaultNumber(1), mcp.Description("how many options each voter may pick; 1 = single-choice (default), higher = multi-select up to this cap")),
 		mcp.WithReadOnlyHintAnnotation(false),
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithIdempotentHintAnnotation(false),
 		mcp.WithOpenWorldHintAnnotation(true),
 	)
-	s.mcp.AddTool(tool, mcp.NewTypedToolHandler(func(ctx context.Context, _ mcp.CallToolRequest, a sendPollArgs) (*mcp.CallToolResult, error) {
+	s.mcp.AddTool(tool, mcp.NewTypedToolHandler(func(ctx context.Context, req mcp.CallToolRequest, a sendPollArgs) (*mcp.CallToolResult, error) {
 		if r := requireNonEmpty("recipient", a.Recipient); r != nil {
 			return r, nil
 		}
 		if r := requireNonEmpty("question", a.Question); r != nil {
 			return r, nil
+		}
+		if s.approver != nil {
+			// Restricted build: never send from the MCP path (see send_message).
+			msg, err := s.approver.RequestPoll(ctx, a.Recipient, client.Poll{
+				Question: a.Question, Options: a.Options, SelectableCount: a.SelectableCount,
+			})
+			if err != nil {
+				return mcp.NewToolResultError("not sent: " + err.Error()), nil
+			}
+			return mcp.NewToolResultText(msg), nil
 		}
 		if len(a.Options) < 2 {
 			return mcp.NewToolResultError("options: need at least 2 entries"), nil
@@ -48,6 +68,7 @@ func (s *Server) registerSendPoll() {
 		if len(a.Options) > 32 {
 			return mcp.NewToolResultError("options: max 32 entries"), nil
 		}
+		ctx = withRateLimitOverride(ctx, req)
 		r := s.client.SendPoll(ctx, a.Recipient, a.Question, a.Options, a.SelectableCount)
 		return resultJSON(r)
 	}))

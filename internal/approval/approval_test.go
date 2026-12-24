@@ -34,9 +34,15 @@ const (
 
 type sent struct{ to, body string }
 
+type sentPoll struct {
+	to   string
+	poll client.Poll
+}
+
 type fakeSender struct {
 	mu        sync.Mutex
 	calls     []sent
+	polls     []sentPoll
 	own       types.JID
 	connected bool
 	result    client.SendResult
@@ -52,6 +58,15 @@ func (f *fakeSender) Send(ctx context.Context, to, body string) client.SendResul
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, sent{to, body})
+	return f.result
+}
+func (f *fakeSender) SendPoll(ctx context.Context, to, q string, opts []string, n int) client.SendResult {
+	if f.onSend != nil {
+		f.onSend(ctx)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.polls = append(f.polls, sentPoll{to, client.Poll{Question: q, Options: opts, SelectableCount: n}})
 	return f.result
 }
 func (f *fakeSender) count() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.calls) }

@@ -12,7 +12,8 @@
     "request_sync",
     "get_status",
     "view_image",
-    "send_message"
+    "send_message",
+    "send_poll"
   ],
   "auto_send_to_self": false,
   "auto_send_recipients": [],

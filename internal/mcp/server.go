@@ -16,6 +16,7 @@ import (
 // Approver files a send for human approval. *approval.Manager satisfies it.
 type Approver interface {
 	Request(ctx context.Context, rawRecipient, body string) (string, error)
+	RequestPoll(ctx context.Context, rawRecipient string, poll client.Poll) (string, error)
 }
 
 // pairingCache is the minimal pairing-state surface pairing_status needs.
@@ -32,7 +33,7 @@ type Server struct {
 	client   *client.Client
 	mcp      *server.MCPServer
 	cache    pairingCache
-	approver Approver // non-nil: send_message files approvals instead of sending
+	approver Approver // non-nil: send_message/send_poll file approvals instead of sending
 }
 
 // NewServer constructs an MCP server with all tools registered against the
@@ -54,7 +55,7 @@ func NewServer(c *client.Client, cache pairingCache) *Server {
 // registers Sealjay's tools, then deletes every tool the policy does not
 // allow, so they are neither listed nor callable. The media resource
 // template (an alternate route to download_media) is never registered.
-// send_message, if allowed, routes through approver and never sends.
+// send_message and send_poll, if allowed, route through approver.
 func NewRestrictedServer(c *client.Client, cache pairingCache, pol *policy.Policy, approver Approver) *Server {
 	mcpSrv := server.NewMCPServer(
 		"whatsapp",
@@ -71,8 +72,8 @@ func NewRestrictedServer(c *client.Client, cache pairingCache, pol *policy.Polic
 	}
 	sort.Strings(drop)
 	s.mcp.DeleteTools(drop...)
-	if pol.ToolAllowed("send_message") && approver == nil {
-		s.mcp.DeleteTools("send_message") // fail closed
+	if approver == nil {
+		s.mcp.DeleteTools(policy.ApprovalTools()...) // fail closed
 	}
 	return s
 }

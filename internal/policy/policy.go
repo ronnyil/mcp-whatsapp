@@ -21,10 +21,10 @@ import (
 
 // EnableableTools is the complete set of tools this fork will ever expose.
 // Everything else Sealjay registers (group admin, block, privacy, presence,
-// reactions, edits, deletes, file/voice/poll sends, mark-read, pairing_status,
+// reactions, edits, deletes, file/voice sends, poll votes, mark-read, pairing_status,
 // download_media, …) is deleted at startup regardless of the policy file.
-// send_message is special: under this fork it never sends directly, it only
-// files an approval request.
+// send_message and send_poll are special: under this fork they never send
+// directly, they go through the approval manager.
 var EnableableTools = map[string]bool{
 	"list_chats":          true,
 	"list_messages":       true,
@@ -38,7 +38,11 @@ var EnableableTools = map[string]bool{
 	"get_status":          true,
 	"view_image":          true,
 	"send_message":        true,
+	"send_poll":           true,
 }
+
+// approvalTools are the enableable tools that send, and so need the approver.
+var approvalTools = []string{"send_message", "send_poll"}
 
 // Recipient is one allowlisted destination. ID is a phone number in
 // international format (digits only, e.g. "972501234567"), a phone-number
@@ -76,12 +80,12 @@ type Policy struct {
 	AccountLabel string      `json:"account_label"`
 	Tools        []string    `json:"tools"`
 	Recipients   []Recipient `json:"recipients"`
-	// AutoSendToSelf lets send_message deliver to the account's own number
+	// AutoSendToSelf lets send_message and send_poll deliver to the account's own number
 	// ("Message yourself") immediately, without approval. Every other
 	// recipient still needs the allowlist and an approval.
 	AutoSendToSelf bool `json:"auto_send_to_self"`
 	// AutoSendRecipients are fixed destinations (typically one shared
-	// family group) that send_message delivers to immediately, without the
+	// family group) that send_message and send_poll deliver to immediately, without the
 	// allowlist or an approval. Phone numbers or group JIDs only; edited
 	// only in this file on the server, never over MCP.
 	AutoSendRecipients []Recipient `json:"auto_send_recipients"`
@@ -117,12 +121,15 @@ func Load(path string) (*Policy, error) {
 	if p.Access.TeamDomain == "" || len(p.Access.AllowedEmails) == 0 {
 		return nil, fmt.Errorf("policy: access.team_domain and access.allowed_emails are required")
 	}
-	if p.tools["send_message"] {
+	for _, t := range approvalTools {
+		if !p.tools[t] {
+			continue
+		}
 		if p.Approval.Listen == "" || p.Approval.PublicURL == "" {
-			return nil, fmt.Errorf("policy: send_message requires approval.listen and approval.public_url")
+			return nil, fmt.Errorf("policy: %s requires approval.listen and approval.public_url", t)
 		}
 		if p.Access.ApproveAUD == "" {
-			return nil, fmt.Errorf("policy: send_message requires access.approve_aud")
+			return nil, fmt.Errorf("policy: %s requires access.approve_aud", t)
 		}
 		if p.Access.ApproveAUD == p.Access.MCPAUD {
 			return nil, fmt.Errorf("policy: approve_aud must differ from mcp_aud (separate Access applications)")
@@ -137,8 +144,8 @@ func Load(path string) (*Policy, error) {
 			return nil, fmt.Errorf("policy: auto_send_recipients entry %q: %v (use a phone number or group JID)", r.Name, err)
 		}
 	}
-	if len(p.AutoSendRecipients) > 0 && !p.tools["send_message"] {
-		return nil, fmt.Errorf("policy: auto_send_recipients requires send_message in tools")
+	if len(p.AutoSendRecipients) > 0 && !p.NeedsApprover() {
+		return nil, fmt.Errorf("policy: auto_send_recipients requires send_message or send_poll in tools")
 	}
 	if p.Approval.TTLMinutes <= 0 {
 		p.Approval.TTLMinutes = 30
@@ -148,6 +155,20 @@ func Load(path string) (*Policy, error) {
 
 // ToolAllowed reports whether the named MCP tool should stay registered.
 func (p *Policy) ToolAllowed(name string) bool { return p.tools[name] }
+
+// NeedsApprover reports whether any enabled tool sends, and so needs the
+// approval manager.
+func (p *Policy) NeedsApprover() bool {
+	for _, t := range approvalTools {
+		if p.tools[t] {
+			return true
+		}
+	}
+	return false
+}
+
+// ApprovalTools lists the tools that must never run without an approver.
+func ApprovalTools() []string { return append([]string(nil), approvalTools...) }
 
 // LIDResolver maps a LID to its phone-number JID. whatsmeow's
 // Store.LIDs satisfies it.

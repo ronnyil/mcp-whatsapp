@@ -13,6 +13,13 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
+// Poll is the content of a new poll.
+type Poll struct {
+	Question        string   `json:"question"`
+	Options         []string `json:"options"`
+	SelectableCount int      `json:"selectable_count"` // options each voter may pick
+}
+
 // SendPoll sends a poll message. options are presented in the order given.
 // selectableCount is clamped to 1 when <= 0.
 func (c *Client) SendPoll(ctx context.Context, recipient, question string, options []string, selectableCount int) SendResult {
@@ -29,6 +36,10 @@ func (c *Client) SendPoll(ctx context.Context, recipient, question string, optio
 	recipientJID, err := parseRecipient(recipient)
 	if err != nil {
 		return SendResult{Success: false, Message: err.Error()}
+	}
+
+	if denied := c.checkRateLimit(ctx, recipientJID); denied != nil {
+		return *denied
 	}
 
 	// BuildPollCreation generates the 32-byte MessageSecret and wires it onto

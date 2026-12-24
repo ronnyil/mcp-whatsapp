@@ -12,6 +12,7 @@ import (
 
 	"github.com/sealjay/mcp-whatsapp/internal/accessjwt"
 	"github.com/sealjay/mcp-whatsapp/internal/accessjwt/jwttest"
+	"github.com/sealjay/mcp-whatsapp/internal/client"
 )
 
 // recordingApprover stands in for approval.Manager: it records what would
@@ -21,6 +22,10 @@ type recordingApprover struct{ requests []string }
 func (r *recordingApprover) Request(_ context.Context, rcpt, body string) (string, error) {
 	r.requests = append(r.requests, rcpt+"|"+body)
 	return "NOT SENT YET. Approval required. https://approve.example/a/x", nil
+}
+
+func (r *recordingApprover) RequestPoll(ctx context.Context, rcpt string, poll client.Poll) (string, error) {
+	return r.Request(ctx, rcpt, poll.Question)
 }
 
 type rpcClient struct {
